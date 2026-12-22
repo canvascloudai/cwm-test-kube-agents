@@ -1,0 +1,329 @@
+{{- if .Values.operator.enabled }}
+{{- $rollingUpdate := include "kube-agents.rollingUpdateFenceposts" (dict "rollingUpdate" .Values.operator.rollingUpdate "defaultSurge" 1 "defaultUnavailable" 0 "scope" "operator.rollingUpdate") | fromYaml }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}-operator
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.operator.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ $rollingUpdate.maxSurge }}
+      maxUnavailable: {{ $rollingUpdate.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "kube-agents.operatorSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kube-agents.operatorSelectorLabels" . | nindent 8 }}
+        {{- /* Admits this pod through a mode-next PlatformAgent's NATS fence,
+               from this namespace only. The callout, not the label, decides
+               who it is. */}}
+        kubeagents.x-k8s.io/a2a-bus-client: operator
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+    spec:
+      {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.operator.topologySpread | default dict).enabled "replicas" .Values.operator.replicaCount "selectorLabels" (include "kube-agents.operatorSelectorLabels" .))) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.operator) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      serviceAccountName: {{ .Release.Name }}-operator-sa
+      {{- with (include "kube-agents.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          command:
+            - /manager
+          args:
+            - --leader-elect
+            - --health-probe-bind-address=:8081
+            {{- /* `| default dict`: a `helm upgrade --reuse-values` from a release
+                   that predates operator.metrics reaches this line with it nil,
+                   as the agentSandbox guard below explains; such a release keeps
+                   the listener off until the value is set. */}}
+            {{- if (.Values.operator.metrics | default dict).enabled }}
+            # Plain HTTP on the pod network: the scrape is GKE Managed
+            # Prometheus from gke-gmp-system, which does not carry a bearer
+            # token the manager's authn/authz filter would accept; the
+            # operator's NetworkPolicy (operator-netpol.yaml) bounds who reads it.
+            - --metrics-bind-address=:{{ include "kube-agents.operatorMetricsPort" . }}
+            - --metrics-secure=false
+            {{- else }}
+            - --metrics-bind-address=0
+            {{- end }}
+          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.operator.image.repository "registry" (include "kube-agents.imageRegistry" .)) }}:{{ .Values.operator.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
+          env:
+            # The manager reads this as a string and treats anything other than
+            # the literal "false" as on (os.Getenv("ENABLE_WEBHOOKS") != "false"
+            # in k8s-operator/cmd/main.go), so it must render quoted. Off by
+            # default because the webhooks need cert-manager and
+            # the chart cannot install it; turning them on without it fails at
+            # apply time on the missing Certificate CRD. See the chart README.
+            # default false: the operator enables webhooks on anything but
+            # "false", so an unset value must render "false", not "", or the
+            # operator starts webhooks that the gates below withhold certs for.
+            - name: ENABLE_WEBHOOKS
+              value: {{ .Values.operator.webhooks.enabled | default false | quote }}
+            # The namespace this pod runs in. The operator admits its own
+            # pods, in this namespace, to the gateway and broker metrics ports
+            # so that it can read the counters behind status.usage; unset, it
+            # renders no such rule and the counters stay where they are.
+            # It and OPERATOR_SERVICE_ACCOUNT also key the manager's own bus
+            # identity in a mode-next agent's identity map, which it publishes
+            # AgentProfile cards with; unset, it renders no identity for itself.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OPERATOR_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            # This container's memory limit in bytes, which the manager turns
+            # into the Go runtime's soft memory limit (nine tenths of it; a
+            # GOMEMLIMIT set through operator.extraEnv wins). Read from the
+            # container itself so it follows operator.resources.limits.memory,
+            # and on Autopilot the limit the cluster admitted rather than the
+            # one written here. With no limit set the Downward API reports the
+            # node's allocatable memory, and the soft limit is a share of that.
+            - name: OPERATOR_MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+            {{- if include "kube-agents.a2aGatewayPodPolicyEnabled" . }}
+            # The chart rendered the A2A gateway's pod admission policy
+            # (templates/a2a-gateway-pod-admission-policy.yaml), from the same helper:
+            # a signal for operator features that must run only where that policy is
+            # installed. Absent, as on the kustomize path or Kubernetes 1.29, such a
+            # feature stays off. It says the policy was rendered, not that it still holds.
+            - name: A2A_GATEWAY_POD_POLICY
+              value: "true"
+            {{- end }}
+            {{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}
+            # The chart rendered the AgentSchedule creator admission policy
+            # (templates/agentschedule-creator-admission-policy.yaml), from the same
+            # helper. Without it the operator admits no user schedule: a run's tier
+            # is its creator's, and only the policy keeps the creator honest. It
+            # says the policy was rendered; the operator reads it before trusting it.
+            - name: A2A_AGENTSCHEDULE_CREATOR_POLICY
+              value: "true"
+            {{- end }}
+            {{- if include "kube-agents.a2aDispatcherJobPolicyEnabled" . }}
+            # The chart rendered the A2A dispatcher's Job admission policy, from the
+            # same helper. The operator runs the dispatcher's Job mode only under it.
+            - name: A2A_DISPATCHER_JOB_POLICY
+              value: "true"
+            {{- end }}
+            # The images the operator resolves for pods the chart never
+            # renders: an agent Deployment whose PlatformAgent omits
+            # spec.deployment.image, the shell sandbox StatefulSet it renders
+            # beside every agent pod, the logging sidecar it injects into
+            # that pod, and the NATS bus's four images. Without these a
+            # mirrored install still reaches ghcr.io and Docker Hub at
+            # reconcile time, long after `helm install` reported success.
+            # CREDENTIAL_PROXY_IMAGE and A2A_BRIDGE_IMAGE are absent by default:
+            # the operator derives the broker from the agent image by swapping
+            # the trailing name, and the bridge the same way when that is the
+            # release platform-agent image by tag (values.yaml, hermesBridge),
+            # so they follow the value below; credentialProxy.image and
+            # hermesBridge.image render them only when set. The sandbox is not derived from the agent image,
+            # so it is always named.
+            - name: PLATFORM_AGENT_IMAGE
+              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.platformAgent.deployment.image.repository "registry" (include "kube-agents.imageRegistry" .)) }}:{{ .Values.platformAgent.deployment.image.tag | default .Chart.AppVersion }}"
+            {{- /* The operator's own image, the same expression as the
+                   container's. The manager discovers it from its pod spec only
+                   when PLATFORM_AGENT_IMAGE is unset too, which the line above
+                   rules out; the A2A next-stack images it renders derive their
+                   registry and tag from it, so the chart says it. */}}
+            - name: OPERATOR_IMAGE
+              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.operator.image.repository "registry" (include "kube-agents.imageRegistry" .)) }}:{{ .Values.operator.image.tag | default .Chart.AppVersion }}"
+            {{- /* `| default dict` and the repository fallback because
+                   agentSandbox is a key this chart gained: a caller that
+                   renders it against an older release's values -- `helm upgrade
+                   --reuse-values` does exactly that -- reaches this line with
+                   .Values.agentSandbox nil, and a bare field access on nil is a
+                   template error that aborts the upgrade after the new CRDs
+                   have already been applied. The same guard
+                   platform-agent-cr.yaml uses for harness.experimental.
+
+                   The repository fallback repeats values.yaml's default because
+                   a nil agentSandbox has no repository either, and there is no
+                   way to read a chart default that the release did not carry.
+                   Keep the two in step. */}}
+            {{- $sandboxImage := (.Values.agentSandbox | default dict).image | default dict }}
+            - name: AGENT_SANDBOX_IMAGE
+              value: "{{ include "kube-agents.imageRepository" (dict "repository" ($sandboxImage.repository | default "ghcr.io/gke-labs/kube-agents/agent-sandbox") "registry" (include "kube-agents.imageRegistry" .)) }}:{{ $sandboxImage.tag | default .Chart.AppVersion }}"
+            {{- /* The credential broker and the hermes-bridge sidecar, the two
+                   images the operator derives from the agent image rather than
+                   from OPERATOR_IMAGE. Rendered only when credentialProxy.image
+                   or hermesBridge.image names a repository or a tag; empty, the
+                   default, renders nothing and the operator keeps deriving. The
+                   same `| default dict` guard as agentSandbox, and here a
+                   release without the key renders nothing, as that release
+                   already did. The repository fallbacks repeat values.yaml's
+                   documented defaults, for the same reason as the sandbox's. */}}
+            {{- $proxyImage := (.Values.credentialProxy | default dict).image | default dict }}
+            {{- if or $proxyImage.repository $proxyImage.tag }}
+            - name: CREDENTIAL_PROXY_IMAGE
+              value: "{{ include "kube-agents.imageRepository" (dict "repository" ($proxyImage.repository | default "ghcr.io/gke-labs/kube-agents/credential-proxy") "registry" (include "kube-agents.imageRegistry" .)) }}:{{ $proxyImage.tag | default .Chart.AppVersion }}"
+            {{- end }}
+            {{- $bridgeImage := (.Values.hermesBridge | default dict).image | default dict }}
+            {{- if or $bridgeImage.repository $bridgeImage.tag }}
+            - name: A2A_BRIDGE_IMAGE
+              value: "{{ include "kube-agents.imageRepository" (dict "repository" ($bridgeImage.repository | default "ghcr.io/gke-labs/kube-agents/hermes-bridge") "registry" (include "kube-agents.imageRegistry" .)) }}:{{ $bridgeImage.tag | default .Chart.AppVersion }}"
+            {{- end }}
+            - name: FLUENT_BIT_IMAGE
+              value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.fluentBit.image.repository "tag" .Values.fluentBit.image.tag "root" .) }}"
+            {{- /* The A2A NATS bus's four third-party images, which the
+                   operator renders for every install and which, like
+                   FLUENT_BIT_IMAGE, follow global.thirdPartyImageRegistry.
+                   Rendered through kube-agents.thirdPartyImage, as
+                   FLUENT_BIT_IMAGE is, because each is pinned by digest
+                   as well as tag: unmirrored, the operator pulls the full pin;
+                   mirrored, it pulls <prefix>/<name>:<tag>, the copy `make
+                   mirror-images` writes. Always set, so the operator never falls
+                   back to its compiled Docker Hub defaults on a mirrored
+                   install, and so A2A_NATS_IMAGE and A2A_NATS_EXPORTER_IMAGE are
+                   set together (the operator omits the exporter sidecar when
+                   only the first is: a2aNATSExporterOmitted, mirrored by
+                   kube-agents.a2aNATSExporterRendered). The one exception is
+                   operator.extraEnv that sets A2A_NATS_IMAGE alone, the mirrored
+                   install from before the exporter existed: the chart's exporter
+                   pin stays out (kube-agents.a2aBusExporterFromChart), so that
+                   install keeps running without the sidecar.
+
+                   kube-agents.a2aBusImage falls back to the chart's own pins
+                   (kube-agents.a2aBusImageDefaults) where the values carry no
+                   a2aBus, the same guard agentSandbox carries above: a render
+                   against an older release's values (`helm upgrade
+                   --reuse-values`) has no a2aBus key, and skipping the four
+                   there would leave the operator on its compiled Docker Hub
+                   defaults while global.thirdPartyImageRegistry, carried over
+                   from that release, says the install pulls from a mirror
+                   only. */}}
+            - name: A2A_NATS_IMAGE
+              value: {{ include "kube-agents.a2aBusImage" (dict "root" $ "key" "nats") | quote }}
+            - name: A2A_PROVISION_IMAGE
+              value: {{ include "kube-agents.a2aBusImage" (dict "root" $ "key" "natsBox") | quote }}
+            - name: A2A_NATS_RELOADER_IMAGE
+              value: {{ include "kube-agents.a2aBusImage" (dict "root" $ "key" "configReloader") | quote }}
+            {{- if include "kube-agents.a2aBusExporterFromChart" $ }}
+            - name: A2A_NATS_EXPORTER_IMAGE
+              value: {{ include "kube-agents.a2aBusImage" (dict "root" $ "key" "prometheusExporter") | quote }}
+            {{- end }}
+            {{- /* The NATS versions a bus upgrade steps through, as version=image
+                   pairs (kube-agents.a2aBusHopImages), mirrored like the four
+                   above. The operator walks the bus through them to the nats
+                   pin (#8031). */}}
+            - name: A2A_NATS_HOP_IMAGES
+              value: {{ include "kube-agents.a2aBusHopImages" $ | quote }}
+            {{- /* The pull identity for those same pods. Redundant for the CR
+                   this release renders, which carries the secrets itself, and
+                   load-bearing for any OTHER PlatformAgent written against this
+                   install: without it that agent reaches an authenticated
+                   mirror with no credentials at all. */}}
+            {{- with (include "kube-agents.imagePullSecretNames" .) }}
+            - name: IMAGE_PULL_SECRETS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
+                   operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
+                   operator.slackTestUsers). */}}
+            {{- with (include "kube-agents.operatorFlagEnv" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- /* Last occurrence of a name wins in a container's env, so an
+                   operator.extraEnv entry still overrides anything above. */}}
+            {{- with .Values.operator.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - containerPort: 8081
+              name: health
+              protocol: TCP
+            {{- if (.Values.operator.metrics | default dict).enabled }}
+            - containerPort: {{ include "kube-agents.operatorMetricsPort" . }}
+              name: metrics
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.operator.webhooks.enabled }}
+            # 10250, not controller-runtime's default 9443: it is the only non-443 port
+            # GKE's automatic control-plane-to-node firewall rule permits, so a private
+            # cluster reaches the webhook without a per-cluster VPC rule. See DefaultPort
+            # in k8s-operator/internal/webhook/platformagent_webhook.go. Keep in sync
+            # with the Service targetPort in operator-webhooks.yaml.
+            - containerPort: 10250
+              name: webhook-server
+              protocol: TCP
+            {{- end }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - "ALL"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          {{- /* Fails the render on a memory limit under
+                 kube-agents.operatorMemoryFloorBytes: a `helm upgrade
+                 --reuse-values` from a release up to 0.16.0 otherwise keeps
+                 that release's 128Mi, and the manager is OOM-killed as its
+                 cache fills. */}}
+          {{- include "kube-agents.operatorResourcesCheck" . }}
+          resources:
+            {{- toYaml .Values.operator.resources | nindent 12 }}
+          volumeMounts:
+            # The bus token: audience-bound to the A2A bus, rotated by the
+            # kubelet. It authenticates nothing until a mode-next identity map
+            # carries the operator's entry.
+            - mountPath: /var/run/secrets/a2a-bus
+              name: a2a-bus-token
+              readOnly: true
+          {{- if .Values.operator.webhooks.enabled }}
+            # controller-runtime's default CertDir. The manager is started
+            # without --webhook-cert-path, so this exact path is what it reads
+            # (k8s-operator/cmd/main.go overrides it only when that flag is given).
+            - mountPath: /tmp/k8s-webhook-server/serving-certs
+              name: cert
+              readOnly: true
+          {{- end }}
+      volumes:
+        - name: a2a-bus-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: a2a-bus
+                  expirationSeconds: 3600
+                  path: token
+      {{- if .Values.operator.webhooks.enabled }}
+        - name: cert
+          secret:
+            defaultMode: 420
+            secretName: {{ include "kube-agents.webhookCertSecretName" . }}
+      {{- end }}
+{{- end }}

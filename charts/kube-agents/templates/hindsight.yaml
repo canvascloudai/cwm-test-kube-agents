@@ -1,0 +1,581 @@
+{{- /*
+The Hindsight memory store, mirroring k8s-operator/config/integrations/hindsight:
+the API Deployment the agents call for long-term memory, the Postgres/pgvector
+StatefulSet behind it, the NetworkPolicies that isolate the API pod and stand
+in for the database's missing password, and the PodMonitoring that watches
+recall latency.
+
+Renders when kube-agents.hindsightEnabled says so: hindsight.enabled = true or
+false is an answer, and null (the default) follows
+platformAgent.harness.memory.provider — the hindsight-backed providers
+(kube_agents_memory, hindsight) get the store, everything else gets nothing.
+*/}}
+{{- if include "kube-agents.hindsightEnabled" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hindsight
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    {{- include "kube-agents.labels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hindsight-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: api
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8888
+      targetPort: http
+---
+{{- $rollingUpdate := include "kube-agents.rollingUpdateFenceposts" (dict "rollingUpdate" .Values.hindsight.api.rollingUpdate "defaultSurge" 1 "defaultUnavailable" 0 "scope" "hindsight.api.rollingUpdate") | fromYaml }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hindsight-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: api
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ $rollingUpdate.maxSurge }}
+      maxUnavailable: {{ $rollingUpdate.maxUnavailable }}
+  # 15 minutes, above the default 600s: a cold roll pulls 1.4 GB before the
+  # container starts and only then spends the startupProbe budget loading
+  # models. k8s-operator/config/integrations/hindsight/api.yaml carries the
+  # canonical account of these timings.
+  progressDeadlineSeconds: 900
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hindsight
+        app.kubernetes.io/component: api
+        {{- include "kube-agents.labels" . | nindent 8 }}
+    spec:
+      {{- with (include "kube-agents.podScheduling" .Values.hindsight.api) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      serviceAccountName: hindsight
+      {{- with (include "kube-agents.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: {{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.hindsight.api.image.repository "tag" .Values.hindsight.api.image.tag "root" .) }}
+          imagePullPolicy: {{ .Values.hindsight.api.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8888
+              protocol: TCP
+          env:
+            - name: HINDSIGHT_API_PORT
+              value: "8888"
+            # The embedding and reranking models are baked into the image, so
+            # the pod needs no Hugging Face egress. Both flags must stay set:
+            # without them the libraries reach out on every cold start and hang
+            # where there is no route out of the cluster.
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            # Extraction and consolidation run through the same inference gateway
+            # the agents use, so model routing and cost attribution stay in one
+            # place. Short name, not an FQDN: it resolves in the release namespace.
+            - name: HINDSIGHT_API_LLM_BASE_URL
+              value: http://inference-gateway/v1
+            - name: HINDSIGHT_API_LLM_MODEL
+              value: model-default
+            # A placeholder rather than a credential: the client library insists
+            # on a non-empty value, and the gateway admits "none" as a keyless
+            # caller (charts/kube-agents/files/litellm_caller_auth.py).
+            - name: HINDSIGHT_API_LLM_API_KEY
+              value: none
+            # Omit `temperature` rather than send a value: a model that refuses
+            # an explicit one answers 400, and the retain surfaces it as
+            # "500 Fact extraction failed" having stored nothing. See the
+            # canonical account in
+            # k8s-operator/config/integrations/hindsight/api.yaml.
+            - name: HINDSIGHT_API_LLM_TEMPERATURE
+              value: none
+            # Passwordless by design; see POSTGRES_HOST_AUTH_METHOD below.
+            # Nothing here is a secret, so nothing here needs a Secret.
+            - name: HINDSIGHT_API_DATABASE_URL
+              value: postgresql://hindsight@hindsight-postgresql:5432/hindsight
+            # Length-sorted bucket batching roughly halves recall latency on the
+            # cross-encoder reranker; see docs/designs/memory.md, "What a recall
+            # costs". Grouping only — same units, same scores.
+            - name: HINDSIGHT_API_RERANKER_LOCAL_BUCKET_BATCHING
+              value: "true"
+          # The request covers steady state (the API idles near 9m, and the
+          # request is what the scheduler places and Autopilot bills); the
+          # limit is the ceiling recall may burst to on the in-process reranker.
+          # CPU above the request is best-effort, so on a node shared with
+          # other CPU-heavy tenants the request is the number to raise. Do not
+          # raise the limit expecting a speedup — that experiment has been run
+          # (2/4 vs 500m/2 left latency unchanged on e2-standard-4:
+          # hyperthreads share the vector units this saturates). The request
+          # also cannot match the limit: system daemonsets hold ~1250m of a
+          # node's 3920m allocatable, so a 4-CPU request would leave the pod
+          # Pending forever. k8s-operator/config/integrations/hindsight/api.yaml
+          # carries the canonical account.
+          resources:
+            {{- toYaml .Values.hindsight.api.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+          # Model loading dominates cold start, so startup gets its own probe
+          # (5s × 60 = 5 minutes of budget) and liveness/readiness stay tight
+          # with no initialDelaySeconds — neither runs until the startupProbe
+          # first succeeds. The kustomize copy's api.yaml comment is the
+          # canonical account of these timings.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8888
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          # Liveness reads /metrics, which the API serves in-process without
+          # the database, not /health, which fails while hindsight-postgresql
+          # is unavailable (#8439). A database move then takes the API out of
+          # rotation through readiness, which still reads /health, instead of
+          # restarting it: on GKE Autopilot the autoscaler moves the one
+          # postgres pod during scale-down, and each move had restarted the
+          # API. Measured on a dev install with postgres scaled to zero for 3
+          # minutes: /metrics answered 200 throughout, readiness took the pod
+          # out, and it came back about 25s after postgres did, with no restart.
+          # An HTTP path rather than a bare TCP check, so a process that still
+          # accepts connections but no longer answers is restarted.
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 8888
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8888
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hindsight-postgresql
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: postgresql
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: postgresql
+  ports:
+    - name: postgresql
+      protocol: TCP
+      port: 5432
+      targetPort: postgresql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hindsight-postgresql
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: postgresql
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  serviceName: hindsight-postgresql
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight
+      app.kubernetes.io/component: postgresql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hindsight
+        app.kubernetes.io/component: postgresql
+        {{- include "kube-agents.labels" . | nindent 8 }}
+    spec:
+      {{- with (include "kube-agents.podScheduling" .Values.hindsight.postgresql) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with (include "kube-agents.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      # The image's entrypoint starts as root and drops to postgres (uid 999)
+      # itself; starting as 999 skips that path, and 999 is the owner the root
+      # entrypoint already gave every existing data volume. The entrypoint
+      # still runs chmod 700 on $PGDATA on every start, which keeps the data
+      # directory's mode check passing after fsGroup adds group bits, and
+      # OnRootMismatch relabels an existing volume once rather than walking it
+      # on every start. A fresh volume depends on that fsGroup pass: its root
+      # arrives root-owned, and only the kubelet's relabel lets uid 999 create
+      # PGDATA inside it. GKE's Persistent Disk CSI driver applies fsGroup to
+      # ReadWriteOnce volumes; under a StorageClass whose driver reports
+      # fsGroupPolicy None, the entrypoint's mkdir fails with EACCES before
+      # initdb runs, where the old root entrypoint would have chowned the
+      # directory itself. Kept in step with
+      # k8s-operator/config/integrations/hindsight/postgresql.yaml and
+      # asserted by tests/test_workload_security_context.py;
+      # docs/designs/memory.md summarises the posture of both Hindsight pods.
+      # Writable paths
+      # under the read-only root: the run emptyDir at /var/run/postgresql
+      # (socket and pid, used by the entrypoint's temporary init server and
+      # the pg_isready probe), the tmp emptyDir at /tmp, and PGDATA on the
+      # PVC. If a write elsewhere fails, add one more emptyDir at that path
+      # and name it here; do not set readOnlyRootFilesystem: false.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgresql
+          # pgvector supplies the vector extension Hindsight's embeddings need.
+          # Pinned by digest in values (from images.json): upstream rebuilds a
+          # version tag in place when the Postgres base is patched, so without
+          # the pin a pod reschedule can move the database to a Postgres minor
+          # nobody chose. A mirrored install pulls the copy by tag, because that
+          # is what `make mirror-images` pushes. Before changing the tag, read
+          # the constraints on it in images.json, which is where they live.
+          image: {{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.hindsight.postgresql.image.repository "tag" .Values.hindsight.postgresql.image.tag "name" "hindsight-postgresql" "root" .) }}
+          imagePullPolicy: {{ .Values.hindsight.postgresql.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: postgresql
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POSTGRES_USER
+              value: hindsight
+            - name: POSTGRES_DB
+              value: hindsight
+            # A subdirectory, not the mount root: the RWO volume arrives with a
+            # lost+found entry and initdb refuses a non-empty data directory.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            # No password. The database is reachable only from the Hindsight
+            # API pod (see the NetworkPolicy below) and holds nothing that is
+            # not already in the agent's context, so a credential here would
+            # buy nothing and cost an install step. Read by initdb ONCE: an
+            # existing volume keeps whatever auth method it was created with.
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: trust
+          # Readiness only, deliberately: the Service above publishes this pod's
+          # address the moment the container starts, and initdb takes several
+          # seconds on a fresh volume, so the Hindsight API otherwise races the
+          # database on first install. A *liveness* probe on Postgres is the
+          # opposite of helpful — a busy database that misses a check gets
+          # restarted mid-transaction.
+          #
+          # -h 127.0.0.1 is what makes this probe close that race rather than
+          # look like it does. The postgres entrypoint runs a *temporary* server
+          # while it applies extensions and init scripts, and that server sets
+          # listen_addresses='' — it answers on the Unix socket only. A bare
+          # pg_isready connects over that socket and so reports ready during
+          # initialisation, minutes before the real server accepts a TCP
+          # connection; measured on this image, the socket says ready for the
+          # entire time the init scripts run while 127.0.0.1 is still refused.
+          # The API connects over TCP, so TCP is what has to be probed.
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -h
+                - 127.0.0.1
+                - -U
+                - hindsight
+                - -d
+                - hindsight
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.hindsight.postgresql.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # The socket and pid file (64Mi, the floor for a process's own small
+        # state) and the entrypoint's /tmp (1Gi, the floor for a directory a
+        # process writes into). PGDATA, where postgres keeps its temp files, is
+        # on the PVC.
+        - name: run
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        volumeMode: Filesystem
+        resources:
+          requests:
+            storage: {{ .Values.hindsight.postgresql.storage }}
+{{- /*
+The two NetworkPolicies render independently under one umbrella:
+hindsight.networkPolicy=false drops both, and each component's own
+networkPolicy.enabled drops that one alone, so an install that cannot keep
+hindsight-api's policy (a gateway its egress rules do not name) still keeps
+hindsight-postgresql's, the only guard on a database that takes no password.
+
+hindsight-api's egress half renders when litellm.enabled, or when
+hindsight.api.networkPolicy.additionalEgress names the peers a bring-your-own
+gateway install reaches instead; the rules it names are appended after the
+in-cluster gateway rule. The comment on the policy below is part of the
+rendered manifest; keep it true of every shape the values can render.
+*/}}
+{{- $hindsightNetworkPolicy := .Values.hindsight.networkPolicy }}
+{{- $apiNetworkPolicy := and $hindsightNetworkPolicy .Values.hindsight.api.networkPolicy.enabled }}
+{{- $postgresqlNetworkPolicy := and $hindsightNetworkPolicy .Values.hindsight.postgresql.networkPolicy.enabled }}
+{{- $apiAdditionalEgress := .Values.hindsight.api.networkPolicy.additionalEgress | default list }}
+{{- $apiEgress := or .Values.litellm.enabled (gt (len $apiAdditionalEgress) 0) }}
+{{- if $apiNetworkPolicy }}
+---
+# Confines hindsight-api's ingress on TCP 8888 to trusted gateway and
+# credential-proxy pods in the release namespace (explicitly excluding
+# shell-sandbox StatefulSet pods, kube-proxy, and session/worker pods) and the
+# GKE Managed Prometheus collector namespace, and its egress to cluster DNS,
+# hindsight-postgresql on TCP 5432,
+# and the in-cluster inference gateway (LiteLLM or standalone-replay) on TCP
+# 80, 4000, and 8080. Models are baked into the image (HF_HUB_OFFLINE=1,
+# TRANSFORMERS_OFFLINE=1) and the pod holds no cloud identity, so neither
+# external HTTPS nor the metadata server's credential ports are permitted
+# unless hindsight.api.networkPolicy.additionalEgress names an external peer;
+# the metadata ranges it refuses. The egress half renders when
+# litellm.enabled, or when additionalEgress names the peers a bring-your-own
+# gateway install (litellm.enabled=false) reaches; with neither, the policy is
+# Ingress-only, so the custom gateway's egress is confined rather than
+# dropped. hindsight-postgresql's policy renders under its own switch and the
+# hindsight.networkPolicy umbrella, not under this policy's.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hindsight-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: api
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+    {{- if $apiEgress }}
+    - Egress
+    {{- end }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: platform-agent
+              app.kubernetes.io/part-of: kube-agents
+            matchExpressions:
+              - key: kubeagents.x-k8s.io/component
+                operator: NotIn
+                values:
+                  - kube-proxy
+                  - credential-proxy
+                  - credential-proxy-exec-tier
+                  - shell-sandbox
+        - podSelector:
+            matchExpressions:
+              - key: kubeagents.x-k8s.io/a2a-component
+                operator: In
+                values:
+                  - gateway
+                  - curator
+      ports:
+        - port: 8888
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gke-gmp-system
+      ports:
+        - port: 8888
+          protocol: TCP
+  {{- if $apiEgress }}
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: node-local-dns
+        - ipBlock:
+            cidr: 169.254.20.10/32
+        - ipBlock:
+            cidr: 169.254.169.254/32
+        # Cluster DNS answers on the kube-dns Service ClusterIP, which a static
+        # manifest cannot know: it is 10.96.0.10 on some GKE clusters and
+        # 34.118.224.10 on others. NetworkPolicy matches that VIP, not the pods
+        # behind it, so the selectors above never fire for it. The two peers
+        # below cover both shapes: the literal handles the classic service
+        # range, and the excepted block handles any VIP outside private space
+        # (34.118.224.0/20 today, whatever GKE allocates next).
+        - ipBlock:
+            cidr: 10.96.0.10/32
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+    - ports:
+        - port: 5432
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hindsight
+              app.kubernetes.io/component: postgresql
+    - ports:
+        - port: 80
+          protocol: TCP
+        - port: 4000
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels:
+              app: litellm
+        - podSelector:
+            matchLabels:
+              app: standalone-replay
+    {{- with $apiAdditionalEgress }}
+    {{- include "kube-agents.hindsightAdditionalEgress" . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- if $postgresqlNetworkPolicy }}
+---
+# The database takes no password, so this is what keeps it private: only the
+# Hindsight API pod may open a connection to it. Ingress only — Postgres makes
+# no outbound calls, and restricting egress it does not use would buy nothing
+# while adding DNS rules to keep correct. On clusters without network policy
+# enforcement the object applies cleanly and does nothing, which is why the
+# database is also on a ClusterIP Service with no external route.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hindsight-postgresql
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: hindsight
+    app.kubernetes.io/component: postgresql
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight
+      app.kubernetes.io/component: postgresql
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hindsight
+              app.kubernetes.io/component: api
+      ports:
+        - port: 5432
+          protocol: TCP
+{{- end }}
+{{- if include "kube-agents.hindsightPodMonitoring" . }}
+---
+# Scraped by GKE Managed Prometheus, the same way the LiteLLM gateway is. The
+# API serves Prometheus text on its ordinary HTTP port, so the selector pins
+# the api component — the Postgres image ships no exporter and would be
+# scraped for 404s if it matched too. The metric worth watching is
+# hindsight_operation_duration_seconds (see docs/designs/memory.md).
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: hindsight-monitoring
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hindsight
+      app.kubernetes.io/component: api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+{{- end }}
+{{- end }}

@@ -1,0 +1,186 @@
+{{ .Chart.Name }} {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) installed in namespace {{ .Release.Namespace }}.
+{{- if and (include "kube-agents.imageRegistry" .) (not (include "kube-agents.thirdPartyImageRegistry" .)) }}
+
+WARNING: global.imageRegistry is set ({{ include "kube-agents.imageRegistry" . }}),
+but global.thirdPartyImageRegistry is empty. Third-party images (LiteLLM,
+fluent-bit, the NATS bus and Hindsight)
+will still be pulled from their upstream public registries. If this cluster
+is restricted or air-gapped, set global.thirdPartyImageRegistry (commonly the
+same prefix) to pull them from your mirror too — see the chart README.
+cert-manager is not rendered by this chart; the composition's
+third_party_image_registry, or your own cert-manager install, covers it.
+{{- end }}
+{{- if and (include "kube-agents.hindsightEnabled" .) (not (and .Values.hindsight.networkPolicy .Values.hindsight.postgresql.networkPolicy.enabled)) }}
+
+WARNING: hindsight-postgresql renders with no NetworkPolicy
+({{ if .Values.hindsight.networkPolicy }}hindsight.postgresql.networkPolicy.enabled{{ else }}hindsight.networkPolicy{{ end }}=false).
+The database takes no password, so that policy is what keeps it to the
+hindsight-api pod: without it, any pod that can reach {{ .Release.Namespace }}
+can open a connection on 5432. If hindsight-api's own policy is the one in
+the way (a gateway its egress rules do not name), set
+hindsight.api.networkPolicy.enabled=false or name the gateway in
+hindsight.api.networkPolicy.additionalEgress, and leave this one on.
+{{- end }}
+{{- $releaseDigests := (.Files.Get "release-digests.yaml" | fromYaml) | default dict }}
+{{- if and .Values.platformAgent.enabled (kindIs "map" $releaseDigests.images) $releaseDigests.images }}
+{{- $defaultWorkerImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/a2a-worker" "tag" "" "name" "a2a-worker") | fromJson }}
+
+{{- if $defaultWorkerImage.pinned }}
+NOTE: the shipped profiles' persona and worker images render by the digests this
+release recorded, for each profile that keeps the chart's own repository and tag.
+{{- else }}
+NOTE: the shipped profiles' persona and worker images render by tag, not by the
+digests this release recorded: {{ $defaultWorkerImage.reason }}.
+{{- end }}
+Each AgentProfile's kubeagents.x-k8s.io/image-pin annotation says which images are
+pinned and why:
+  kubectl -n {{ .Release.Namespace }} get agentprofiles -o custom-columns='NAME:.metadata.name,PIN:.metadata.annotations.kubeagents\.x-k8s\.io/image-pin'
+{{- end }}
+{{- $profiles := .Values.profiles | default dict }}
+{{- $fleetAudit := $profiles.fleetAudit | default dict }}
+{{- $clusterProfile := $profiles.cluster | default dict }}
+{{- $clusterTiers := $clusterProfile.allowedTiers | default list }}
+{{- if and .Values.platformAgent.enabled $fleetAudit.enabled (not (and $clusterProfile.enabled (has "read" $clusterTiers) (has "unattended" $clusterTiers))) }}
+
+WARNING: profiles.fleetAudit is enabled, but no cluster profile takes a
+scheduled run's children ({{ if $clusterProfile.enabled }}profiles.cluster.allowedTiers does not list both read and unattended{{ else }}profiles.cluster.enabled=false{{ end }}).
+A scheduled audit, the compliance-audit canary included, delegates each
+cluster's checks to the cluster profile. The gateway offers a scheduled run
+only profiles that list unattended, and runs each child at read. Until the
+cluster profile lists both, every audit has no one to delegate to and stores
+no report. Enable profiles.cluster and set its allowedTiers to read and
+unattended.
+{{- end }}
+{{- if and .Values.litellm.enabled (ne .Release.Namespace "kubeagents-system") }}
+
+WARNING: this release is not in the kubeagents-system namespace, but the
+agent's baked default model endpoint is
+http://inference-gateway.kubeagents-system.svc.cluster.local/v1 — the agent will NOT
+reach the LiteLLM gateway installed here ({{ .Release.Namespace }}). Install
+into kubeagents-system, or override the agent's model endpoint.
+{{- end }}
+{{- if and .Values.litellm.enabled (eq .Values.litellm.modelProvider "openai_compatible") (hasPrefix "http://" (.Values.litellm.openaiCompatible.apiBase | default "")) }}
+{{- $upstreamEgress := include "kube-agents.openaiCompatibleEgress" . | default "{}" | fromJson }}
+{{- if not $upstreamEgress.namespace }}
+
+WARNING: litellm.openaiCompatible.apiBase {{ .Values.litellm.openaiCompatible.apiBase }}
+is plain http to a server outside the cluster. Prompts, which can carry cluster
+data, and the OPENAI_COMPATIBLE_API_KEY cross the network unencrypted. Serve the
+endpoint over https.
+{{- end }}
+{{- end }}
+{{- if and .Values.litellm.enabled (eq .Values.litellm.modelProvider "openai_compatible") }}
+{{- $openaiCompatibleBase := .Values.litellm.openaiCompatible.apiBase | default "" | toString }}
+{{- $openaiCompatibleHost := $openaiCompatibleBase | trimPrefix "https://" | trimPrefix "http://" | splitList "/" | first | splitList ":" | first | lower }}
+{{- $openaiCompatibleLabels := splitList "." $openaiCompatibleHost }}
+{{- if and (eq (len $openaiCompatibleLabels) 2) (ne (index $openaiCompatibleLabels 1) "svc") (not (include "kube-agents.openaiCompatibleEgress" .)) }}
+
+WARNING: litellm.openaiCompatible.apiBase {{ $openaiCompatibleBase }} names a
+two-label host, which the chart reads as a public hostname, so the gateway gets
+no egress rule for it and reaches it only over its public port-443 rule. If it
+is an in-cluster Service, write it as <svc>.<ns>.svc ({{ $openaiCompatibleHost }}.svc),
+or every model call will time out.
+{{- end }}
+{{- end }}
+
+{{- if .Values.platformAgent.enabled }}
+{{- $vertexCredRef := ((.Values.litellm.vertex).credentialsSecretRef) | default dict }}
+{{- $vertexProjectRef := ((.Values.litellm.vertex).projectSecretRef) | default dict }}
+
+Before the agent pod can start, the Secret "{{ .Values.platformAgent.credentials.secretName }}"
+must exist in {{ .Release.Namespace }} with an API_SERVER_KEY entry{{ if and .Values.litellm.enabled (eq .Values.litellm.modelProvider "vertex_ai") }}{{ if and $vertexCredRef.name (eq $vertexCredRef.name .Values.platformAgent.credentials.secretName) }} and the Vertex service-account key in {{ $vertexCredRef.key }}{{ end }}{{ if and $vertexProjectRef.name (eq $vertexProjectRef.name .Values.platformAgent.credentials.secretName) }} and the Vertex project ID in {{ $vertexProjectRef.key }}{{ end }}.{{ if and $vertexCredRef.name (ne $vertexCredRef.name .Values.platformAgent.credentials.secretName) }} The Vertex service-account key is read from Secret "{{ $vertexCredRef.name }}" ({{ $vertexCredRef.key }}).{{ else if not $vertexCredRef.name }} The
+vertex_ai provider needs no model API key — the gateway authenticates with
+Workload Identity.{{ end }}{{ if and $vertexProjectRef.name (ne $vertexProjectRef.name .Values.platformAgent.credentials.secretName) }} The Vertex project ID is read from Secret "{{ $vertexProjectRef.name }}" ({{ $vertexProjectRef.key }}).{{ end }}{{ else if and .Values.litellm.enabled (eq .Values.litellm.modelProvider "openai_compatible") }}. The
+openai_compatible provider's key is optional: add OPENAI_COMPATIBLE_API_KEY
+when the server at {{ .Values.litellm.openaiCompatible.apiBase }} checks one.
+{{- with .Values.litellm.openaiCompatible.caBundleSecretRef.name }}
+The gateway also mounts the CA bundle from the Secret "{{ . }}" (key
+"{{ $.Values.litellm.openaiCompatible.caBundleSecretRef.key }}"), which must exist in {{ $.Release.Namespace }}.
+{{- end }}
+{{- with .Values.litellm.envFromSecret }}
+The gateway also reads the Secret "{{ . }}" as environment variables (envFrom),
+which must exist in {{ $.Release.Namespace }}; with OPENAI_COMPATIBLE_OAUTH_TOKEN_URL in it,
+the gateway exchanges the client credentials there for the server's bearer token.
+{{- end }}{{ else if and .Values.litellm.enabled (not (has .Values.litellm.modelProvider (list "gemini" "anthropic" "openai"))) }}. The
+{{ .Values.litellm.modelProvider }} provider reads its credentials from the Secret litellm.envFromSecret names
+{{- with .Values.litellm.envFromSecret }}, "{{ . }}" (envFrom), which must exist in {{ $.Release.Namespace }} before
+the first model call.{{ else }}; none is named, so the gateway has no credentials until one is set.{{ end }}{{ else }} plus your
+model-provider key (ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY).{{ end }}
+{{- if .Values.platformAgent.credentials.create }}
+This release created it from platformAgent.credentials.data, generating
+API_SERVER_KEY, SESSION_KV_API_KEY and SESSION_KV_SALT where data has none
+(preserved across upgrades).
+{{- else }}
+Two further keys are read from the same Secret: SESSION_KV_API_KEY and
+SESSION_KV_SALT. Without them the agent still starts, but the in-pod
+k8s-event-watcher exits on every start and NO cluster events are watched, the
+pod-local Session KV server rejects every request, and identity pseudonyms are
+not stable across restarts. See the chart README.
+{{- end }}
+
+For GCP access, bind your Google Service Account to the credential broker's KSA
+"{{ .Values.platformAgent.security.serviceAccountName }}" via Workload Identity
+(see the chart README).
+
+NOTE — uninstalling: the PlatformAgent custom resource carries a finalizer that
+only the operator can clear. Delete the PlatformAgent and wait for it to go
+away BEFORE `helm uninstall {{ .Release.Name }}`, otherwise the CR strands:
+
+  kubectl delete platformagent {{ .Values.platformAgent.name }} -n {{ .Release.Namespace }} --wait
+  helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- end }}
+
+{{ if and .Values.operator.enabled (not (and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version))) -}}
+WARNING: the operator RBAC admission policy (kube-agents-operator-rbac) is not
+installed: it needs admissionPolicy.enabled=true and Kubernetes 1.30 or later,
+where ValidatingAdmissionPolicy is v1. Without it, the API server's escalation
+check is all that bounds the operator's RBAC writes.
+{{ end -}}
+
+{{ if and .Values.operator.enabled .Values.operator.webhooks.enabled -}}
+Admission webhooks are ON. The API server calls {{ include "kube-agents.webhookServiceName" . }}
+{{- if .Values.operator.webhooks.certManager.enabled }}
+on :10250, using a certificate cert-manager issues into
+{{ include "kube-agents.webhookCertSecretName" . }}. If the operator pod stays in
+ContainerCreating, that Secret has not been issued yet — check cert-manager:
+
+  kubectl get certificate {{ include "kube-agents.webhookCertificateName" . }} -n {{ .Release.Namespace }}
+{{- else }}
+on :10250, using the certificate you provide in the Secret
+{{ include "kube-agents.webhookCertSecretName" . }} — certManager.enabled=false, so
+this release renders no Issuer and no Certificate. If the operator pod stays in
+ContainerCreating, that Secret does not exist in {{ .Release.Namespace }} yet.
+{{- end }}
+
+failurePolicy is {{ .Values.operator.webhooks.failurePolicy }}.
+{{- if eq .Values.operator.webhooks.failurePolicy "Ignore" }} With Ignore, a PlatformAgent
+written while the operator is down is admitted without the webhook's validation
+and defaulting. Set operator.webhooks.failurePolicy=Fail on a later upgrade for
+the kustomize path's guarantee.
+{{- end }}
+{{- else if .Values.operator.webhooks.enabled -}}
+Admission webhooks are NOT rendered: operator.webhooks.enabled=true has no
+effect while operator.enabled=false, because the webhooks are served by the
+operator pod this release does not install.
+{{- else -}}
+Admission webhooks are off (operator.webhooks.enabled=false), so CRD-level CEL
+validation and OpenAPI defaulting apply but the webhooks' extra validation,
+defaulting, and delete-protection do not. Install cert-manager and re-run with
+--set operator.webhooks.enabled=true to turn them on; the provisioning scripts /
+kustomize path enables them by default.
+{{- end }}
+{{- if and .Values.litellm.enabled .Values.litellm.networkPolicy (not (and .Values.platformAgent.enabled .Values.operator.enabled)) }}
+
+This release renders the static litellm-policy, because platformAgent.enabled or
+operator.enabled is false. Before an upgrade that sets both true, annotate the live
+policy so Helm keeps it for the operator to adopt instead of pruning it and leaving
+LiteLLM unselected until the operator has reconciled:
+
+  kubectl annotate netpol litellm-policy -n {{ .Release.Namespace }} helm.sh/resource-policy=keep
+
+Chart README, "Upgrade notes: static to dynamic NetworkPolicy".
+{{- end }}
+{{- if .Values.quotaPreflight.enabled }}
+
+{{ include "kube-agents.footprintSummary" . }}
+{{- end }}
